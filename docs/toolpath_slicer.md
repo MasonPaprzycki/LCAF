@@ -205,25 +205,38 @@ rigidly holds every segment the lower die reaches, not just the nearest one
 widening the anvil's axial hold must never make the striking disc's rigid
 footprint touch a segment it wasn't asked to.
 
-Material either footprint displaces is not deleted: it relaxes smoothly,
-immediately adjacent to it -- both axially into neighbouring segments and
-tangentially around neighbouring angles -- toward the target's own known
-boundary in that exact direction, the same way forge-temperature steel
-spreads out from under a die rather than shrinking in volume. Tangentially,
-and axially back toward the clamp, that relaxation fades out within a
-couple of footprint dimensions of the die's edge, as before; axially
-*forward* (+X, toward the free end), it reaches much further -- see
-[Forward propagation](#forward-propagation) below -- since the clamp cannot
-move but the free end can, so displaced material has somewhere to actually
-go in that direction. In every direction it is bounded so it never
-overshoots past the target's own boundary in that exact direction (never
-past that segment's own eventual value), and is tied entirely to that die's
-own contact interface: material outside a strike's zone of influence is
-left completely untouched by it. Each ray's move toward target is a smooth,
-gradual blend -- never an instant jump -- so two neighbouring rays never
-differ by more than a smooth taper between them; see
-[Material and temperature](#material-and-temperature) below for exactly how
-much of that blend happens per strike, and how it is no longer isotropic.
+Material either footprint displaces is not deleted. Two effects account for
+it, immediately adjacent to the strike -- both axially into neighbouring
+segments and tangentially around neighbouring angles -- and both bounded to
+that die's own contact interface: material outside a strike's zone of
+influence is left completely untouched by either.
+
+The first is a smooth relaxation toward the target's own known boundary in
+that exact direction -- growing or shrinking as needed, a gradual blend
+never an instant jump, so two neighbouring rays never differ by more than a
+smooth taper between them. This is what lets angles no rotation ever
+directly strikes (the corners between two adjacent die faces) still
+converge onto the target given enough strikes/cycles.
+
+The second, layered on top of the first, is genuine local, volume-conserving
+growth: the exact cross-sectional area the die's rigid clip removes this
+strike reappears, in full, as a real radius increase on the material
+immediately around it -- the actual mechanism (not a metaphor) behind
+forge-temperature steel spreading out from under a die rather than
+shrinking in volume. Unlike the relaxation above, this growth is allowed to
+push material past the *original* stock surface (real forge-temperature
+"flash" does exactly that) -- it is only ever corrected back down once that
+exact material's own dedicated strike eventually arrives, by the rigid die
+clip itself, regardless of how far any earlier growth pushed it.
+
+Both effects fade out within a couple of footprint dimensions of the die's
+edge tangentially, and axially back toward the clamp; axially *forward*
+(+X, toward the free end), both reach much further -- see [Forward
+propagation](#forward-propagation) below -- since the clamp cannot move but
+the free end can, so displaced material has somewhere to actually go in
+that direction. See [Material and
+temperature](#material-and-temperature) below for exactly how much of the
+relaxation happens per strike, and how neither effect is isotropic.
 
 At the default `upper_die_radius_mm` (which always fully covers the target
 at the segment it strikes), **the final shape, once enough rotations/cycles
@@ -366,16 +379,18 @@ an abrupt stub glued past the target's own length.
 ## Volume conservation and the trim allowance
 
 Forging never creates or deletes material -- unlike machining, nothing is
-cut away. The local bulge described above -- even with the forward
-propagation just described reaching much further than it used to -- is
-still bounded so it never overshoots the target's own boundary anywhere;
-by itself it does not account for every bit of cross-sectional area a
-strike removes. Whatever it does not locally reabsorb has to go somewhere:
-real open-die forging pushes it out the free end (the clamped end cannot
-move), extending the billet's total length beyond the target's own --
-exactly the "upset" a bar undergoes when its cross-section is reduced
-without also being cut shorter, which a shop then saws off once forging is
-complete.
+cut away. The local growth described above accounts, exactly, for the area
+one single strike's own rigid clip removes -- but only within that
+strike's own margin, and only up to a hard ceiling on how far several
+different strikes can pile growth onto the same material in total (see
+`visualization._MAX_GROWTH_RADIUS_FRACTION`); it is not, and is not meant
+to be, a full running account of every bit of cross-sectional area removed
+over an entire plan. Whatever it does not locally reabsorb has to go
+somewhere: real open-die forging pushes it out the free end (the clamped
+end cannot move), extending the billet's total length beyond the target's
+own -- exactly the "upset" a bar undergoes when its cross-section is
+reduced without also being cut shorter, which a shop then saws off once
+forging is complete.
 
 `lcaf.toolpathing.visualization.axial_trim_allowance_mm(plan,
 operation_index, operation_progress, radial_segments=48)` computes that
@@ -500,3 +515,11 @@ prove every generated program off-material, and use the deformation
 preview, trim allowance, and force/pressure estimate as planning aids only
 -- not as a substitute for a real forming simulation or physical trial
 where the process, material, or tooling is unfamiliar.
+
+For an actual forming simulation of this same exported JSONL -- a JAX-FEM
+elastoplastic FEM solve or a Genesis MPM solve, both with their own,
+separately documented scope limits -- see
+[physics_simulation.md](physics_simulation.md). Both are launchable from
+this same UI (see [toolpath_slicer_ui_guide.md](toolpath_slicer_ui_guide.md)'s
+section 5), but are a materially heavier, optional, offline step, not a
+replacement for the geometric preview above.

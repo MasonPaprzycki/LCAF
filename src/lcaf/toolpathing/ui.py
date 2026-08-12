@@ -2,14 +2,28 @@
 
 This is deliberately a planning/proving front end, not a machine-control UI.
 It never connects to LinuxCNC or sends a command; its only output is JSONL for
-review and later loading by ``ForgeBrain``.
+review and later loading by ``ForgeBrain``. Section 5 ("Physics simulation")
+can additionally launch the JAX-FEM/Genesis backends
+(:mod:`lcaf.simulation.JAXFEM.toolpath_forge`,
+:mod:`lcaf.simulation.Genesis.GenesisForge`) as local subprocesses against
+the currently planned toolpath -- still purely offline, still no LinuxCNC
+connection -- see ``docs/physics_simulation.md``. This module itself stays
+free of jax/genesis imports (those are heavy, GPU-oriented, and not
+installed everywhere this lightweight Tk UI runs); it only ever shells out
+to them.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import math
+import os
+import queue
+import subprocess
+import sys
+import threading
 import tkinter as tk
+from datetime import datetime
 from time import perf_counter
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -31,6 +45,7 @@ from .visualization import (
     disc_contact_profile,
     disc_rim_profile,
     find_sufficient_cycles,
+    interpolate_ring,
     material_state,
     radial_resample,
 )
@@ -51,6 +66,91 @@ _MATERIAL_FAMILY_TEMPERATURE_HINTS = {
 def _material_temperature_hint(material_key: str) -> str:
     family = material_key.split("_", 1)[0]
     return _MATERIAL_FAMILY_TEMPERATURE_HINTS.get(family, "")
+
+
+# -- 3D preview shading -----------------------------------------------------
+#
+# The 3D envelope playback (Forge3DPreview) is a computational-geometry
+# preview, not a lit render, but a completely flat, unshaded polygon soup
+# reads as a thin, unconvincing "shell" rather than a solid piece of forged
+# material -- especially where the local growth/flash bulge (see
+# visualization._apply_strike_3d) pushes a patch of the surface out past its
+# neighbours with no visual cue distinguishing it from undisturbed stock.
+# These helpers add a cheap, stylised per-face Lambertian shade (reusing the
+# same view-space depth the renderer already computes for painter's-algorithm
+# sorting, so the lighting rotates naturally with the camera) plus a warm
+# highlight tint wherever a face's own material has locally grown past the
+# pristine stock radius, so flash reads as visibly displaced material instead
+# of being indistinguishable from the rest of the bar.
+
+_AMBIENT_LIGHT = 0.35
+_GROWTH_HIGHLIGHT_RGB = (255, 150, 70)
+# Growth ramps to a fully-saturated highlight by the time a ray sits this
+# fraction of stock_radius_mm above the pristine surface -- well inside
+# visualization._MAX_GROWTH_RADIUS_FRACTION's own 1.20x hard ceiling, so the
+# tint is already vivid before growth reaches its own maximum extent.
+_GROWTH_HIGHLIGHT_SPAN_FRACTION = 0.15
+
+
+def _hex_to_rgb(color: str) -> tuple[int, int, int]:
+    color = color.lstrip("#")
+    return int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
+
+
+def _rgb_to_hex(rgb: tuple[float, float, float]) -> str:
+    return "#" + "".join(f"{max(0, min(255, round(channel))):02x}" for channel in rgb)
+
+
+def _blend_rgb(base: tuple[int, int, int], target: tuple[int, int, int], t: float) -> tuple[float, float, float]:
+    t = max(0.0, min(1.0, t))
+    return tuple(b + (a - b) * t for b, a in zip(base, target))
+
+
+def _quad_normal(corners: Sequence[tuple[float, float, float]]) -> tuple[float, float, float]:
+    """An (unnormalised) outward-ish normal from the first three corners of
+    a small planar face, via a plain cross product of two of its own edges."""
+    (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = corners[0], corners[1], corners[2]
+    e1 = (x1 - x0, y1 - y0, z1 - z0)
+    e2 = (x2 - x0, y2 - y0, z2 - z0)
+    return (
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    )
+
+
+def _lit_color(base_hex: str, normal: tuple[float, float, float], depth) -> str:
+    """Shade ``base_hex`` by how much ``normal`` faces the camera.
+
+    ``depth`` is the same view-space depth closure :func:`Forge3DPreview.
+    _projector` already builds for painter's-algorithm face sorting -- since
+    it is a purely linear function of (x, y, z) with no translation term (see
+    that method), calling it on a direction vector instead of a point is
+    exactly the rotation the current camera view already applies, so the
+    shading turns naturally with the model as the user rotates/rolls it
+    rather than looking pasted-on.
+    """
+    nx, ny, nz = normal
+    magnitude = math.sqrt(nx * nx + ny * ny + nz * nz)
+    facing = 0.0 if magnitude <= 1e-9 else max(-1.0, min(1.0, depth(nx, ny, nz) / magnitude))
+    brightness = _AMBIENT_LIGHT + (1.0 - _AMBIENT_LIGHT) * max(0.0, facing)
+    return _rgb_to_hex(tuple(channel * brightness for channel in _hex_to_rgb(base_hex)))
+
+
+def _growth_tint(base_hex: str, max_radius_mm: float, stock_radius_mm: float) -> str:
+    """Blend ``base_hex`` toward a warm highlight wherever ``max_radius_mm``
+    (a face's own furthest corner from the axis) sits above
+    ``stock_radius_mm`` -- i.e. wherever local growth has actually pushed
+    material past the pristine stock surface, the real, physical "flash"
+    effect described in visualization._apply_strike_3d's own docstring.
+    """
+    if stock_radius_mm <= 1e-9:
+        return base_hex
+    excess = max_radius_mm - stock_radius_mm
+    if excess <= 0.0:
+        return base_hex
+    t = min(1.0, excess / (_GROWTH_HIGHLIGHT_SPAN_FRACTION * stock_radius_mm))
+    return _rgb_to_hex(_blend_rgb(_hex_to_rgb(base_hex), _GROWTH_HIGHLIGHT_RGB, t))
 
 
 class ForgePreview(ttk.Frame):
@@ -427,7 +527,7 @@ class Forge3DPreview(ttk.Frame):
 
     background = "#101827"
     text = "#d9e2f2"
-    stock_faces = ("#7e1f28", "#a92d35", "#cc3a40")
+    stock_color = "#a92d35"
     stock_edge = "#ff7a7a"
     target = "#58d49c"
     die = "#ffbd4a"
@@ -546,6 +646,48 @@ class Forge3DPreview(ttk.Frame):
         self.selected_rotation = float(operation["rotation"])
         self.redraw()
 
+    def _axial_subdivisions(self) -> int:
+        """Extra interpolated stations inserted between each real pair, for
+        the 3D preview's own axial smoothness only -- scales with the same
+        "mesh quality" control the radial tessellation already uses, so
+        turning it up visibly softens the axial facets too. Without this, a
+        short part's own handful of strike stations dominates the preview's
+        blockiness no matter how finely the radial direction is resolved,
+        which is why that slider used to look like it did nothing.
+        """
+        if self.mesh_quality <= 32:
+            return 0
+        if self.mesh_quality <= 64:
+            return 1
+        if self.mesh_quality <= 96:
+            return 2
+        return 3
+
+    def _supersample_axially(
+        self, x_values: Sequence[float], rings: Sequence[tuple]
+    ) -> tuple[list[float], list[tuple]]:
+        """Insert :meth:`_axial_subdivisions` linearly-interpolated stations
+        between every pair of real, already-computed adjacent stations --
+        display smoothing only (via ``visualization.interpolate_ring``); the
+        strike-planning stations themselves and every planned coordinate are
+        completely unaffected.
+        """
+        subdivisions = self._axial_subdivisions()
+        if subdivisions <= 0 or len(x_values) < 2:
+            return list(x_values), list(rings)
+        dense_x: list[float] = []
+        dense_rings: list[tuple] = []
+        for index in range(len(x_values) - 1):
+            dense_x.append(x_values[index])
+            dense_rings.append(rings[index])
+            for step in range(1, subdivisions + 1):
+                t = step / (subdivisions + 1)
+                dense_x.append(x_values[index] + (x_values[index + 1] - x_values[index]) * t)
+                dense_rings.append(interpolate_ring(rings[index], rings[index + 1], t))
+        dense_x.append(x_values[-1])
+        dense_rings.append(rings[-1])
+        return dense_x, dense_rings
+
     def redraw(self) -> None:
         canvas = self.canvas
         canvas.delete("all")
@@ -579,19 +721,48 @@ class Forge3DPreview(ttk.Frame):
             width, height, sections, extra_max_x=extension_x if axial_extension_mm > 0.0 else None
         )
 
+        station_x = [section.x_model_mm for section in sections]
+        dense_x, dense_rings = self._supersample_axially(station_x, material_rings)
+
+        # Each lateral face is shaded by its own facet normal against the
+        # current camera view (see _lit_color) instead of a flat, repeating
+        # 3-colour band -- a continuously varying tone reads as a curved,
+        # solid piece of material instead of a flat polygon swatch -- and
+        # tinted warm wherever local growth (visualization._apply_strike_3d's
+        # own volume-conserving growth pass) has actually pushed that face's
+        # material past the pristine stock radius, so flash is visibly
+        # distinct from undisturbed stock rather than identically coloured.
         faces: list[tuple[float, tuple[float, ...], str]] = []
-        for station_index in range(len(sections) - 1):
+        for station_index in range(len(dense_x) - 1):
+            x_a, x_b = dense_x[station_index], dense_x[station_index + 1]
+            ring_a, ring_b = dense_rings[station_index], dense_rings[station_index + 1]
             for radial_index in range(segment_count):
                 next_radial = (radial_index + 1) % segment_count
-                ring_a, ring_b = material_rings[station_index], material_rings[station_index + 1]
                 corners = (
-                    (sections[station_index].x_model_mm, *ring_a[radial_index]),
-                    (sections[station_index].x_model_mm, *ring_a[next_radial]),
-                    (sections[station_index + 1].x_model_mm, *ring_b[next_radial]),
-                    (sections[station_index + 1].x_model_mm, *ring_b[radial_index]),
+                    (x_a, *ring_a[radial_index]),
+                    (x_a, *ring_a[next_radial]),
+                    (x_b, *ring_b[next_radial]),
+                    (x_b, *ring_b[radial_index]),
                 )
-                shade = self.stock_faces[radial_index % len(self.stock_faces)]
+                lit = _lit_color(self.stock_color, _quad_normal(corners), depth)
+                max_radius = max(math.hypot(y, z) for _, y, z in corners)
+                shade = _growth_tint(lit, max_radius, self.stock_radius)
                 faces.append((sum(depth(*corner) for corner in corners) / 4.0, tuple(value for corner in corners for value in project(*corner)), shade))
+
+        # End caps: the lateral faces above only cover the tube's own outer
+        # wall -- without these the preview reads as a hollow shell the
+        # moment either end is even partly visible (e.g. rotated to look
+        # toward the clamp), rather than a real, solid piece of stock. The
+        # free end is capped by the trim-allowance stub below instead, when
+        # one is being drawn.
+        cap_specs = [(0, (-1.0, 0.0, 0.0))]
+        if axial_extension_mm <= 0.0:
+            cap_specs.append((len(dense_x) - 1, (1.0, 0.0, 0.0)))
+        for index, normal in cap_specs:
+            x = dense_x[index]
+            lit = _lit_color(self.stock_color, normal, depth)
+            corners = tuple((x, y, z) for y, z in dense_rings[index])
+            faces.append((depth(x, 0.0, 0.0), tuple(value for corner in corners for value in project(*corner)), lit))
 
         if axial_extension_mm > 0.0:
             # The trim-allowance stub: a straight extrusion of the free
@@ -599,7 +770,9 @@ class Forge3DPreview(ttk.Frame):
             # own shape is the most honest available guess at what the
             # (not-yet-locally-reabsorbed) excess material actually looks
             # like there. Rendered in a distinct amber so it reads as "to be
-            # sawn off," not more of the same forged stock.
+            # sawn off," not more of the same forged stock -- still lit the
+            # same way as the rest of the bar so it doesn't look like a flat
+            # cardboard cutout stuck on the end.
             free_ring = material_rings[-1]
             for radial_index in range(segment_count):
                 next_radial = (radial_index + 1) % segment_count
@@ -609,11 +782,19 @@ class Forge3DPreview(ttk.Frame):
                     (extension_x, *free_ring[next_radial]),
                     (extension_x, *free_ring[radial_index]),
                 )
+                lit = _lit_color(self.trim_allowance, _quad_normal(corners), depth)
                 faces.append((
                     sum(depth(*corner) for corner in corners) / 4.0,
                     tuple(value for corner in corners for value in project(*corner)),
-                    self.trim_allowance,
+                    lit,
                 ))
+            end_corners = tuple((extension_x, y, z) for y, z in free_ring)
+            lit_end = _lit_color(self.trim_allowance, (1.0, 0.0, 0.0), depth)
+            faces.append((
+                depth(extension_x, 0.0, 0.0),
+                tuple(value for corner in end_corners for value in project(*corner)),
+                lit_end,
+            ))
 
         for _, coordinates, color in sorted(faces, key=lambda face: face[0]):
             canvas.create_polygon(*coordinates, fill=color, outline="#6f1820", width=1)
@@ -646,8 +827,8 @@ class Forge3DPreview(ttk.Frame):
             canvas.create_line(*coordinates, fill=self.target, width=1)
 
         if self.show_dies:
-            self._draw_upper_die(project)
-            self._draw_lower_die(project)
+            self._draw_upper_die(project, depth)
+            self._draw_lower_die(project, depth)
         canvas.create_text(22, height - 20, anchor="w", text="solid red: remaining clipped stock   green wireframe: target geometry   gold: lower die (moves)   translucent blue: fixed upper die, sized circular disc (toggle below)", fill=self.text, font=("Segoe UI", 9))
         operation = self.plan.operations[self.operation_index]
         canvas.create_text(width - 22, height - 20, anchor="e", text=f"step {self.operation_index + 1}/{len(self.plan.operations)} · A={float(operation['rotation']):.0f}°", fill=self.text, font=("Segoe UI", 9))
@@ -753,6 +934,7 @@ class Forge3DPreview(ttk.Frame):
     def _draw_solid_profile_prism(
         self,
         project,
+        view_depth,
         section_x: float,
         x_half_width: float,
         normal_y: float,
@@ -770,6 +952,9 @@ class Forge3DPreview(ttk.Frame):
         two axial end walls connecting them, so the die reads as a real
         solid block rather than an infinitely thin, unbounded sheet. Pass a
         canvas ``stipple`` pattern (e.g. ``"gray50"``) for a translucent look.
+        Each quad is shaded by its own facet normal against the current
+        camera (see ``_lit_color``), the same treatment the stock mesh gets,
+        so the die reads as a lit solid rather than a flat colour swatch.
         """
 
         def vertex(x_offset: float, tangential_offset: float, depth: float) -> tuple[float, float, float]:
@@ -781,7 +966,8 @@ class Forge3DPreview(ttk.Frame):
 
         def fill_quad(*corners: tuple[float, float, float]) -> None:
             coordinates = [value for corner in corners for value in project(*corner)]
-            self.canvas.create_polygon(*coordinates, fill=color, outline="#fff0a3", width=1, stipple=stipple)
+            lit = _lit_color(color, _quad_normal(corners), view_depth)
+            self.canvas.create_polygon(*coordinates, fill=lit, outline="#fff0a3", width=1, stipple=stipple)
 
         for profile in (front_profile, back_profile):
             for index in range(len(profile) - 1):
@@ -810,6 +996,7 @@ class Forge3DPreview(ttk.Frame):
     def _draw_solid_disc(
         self,
         project,
+        view_depth,
         section_x: float,
         rim: Sequence[tuple[float, float]],
         depth_mm: float,
@@ -830,7 +1017,10 @@ class Forge3DPreview(ttk.Frame):
         :func:`lcaf.toolpathing.visualization.disc_rim_profile`) -- the
         rendered tool is always the true, physical shape of the die, never
         flattened or shrunk to reflect how far this one strike's rigid
-        contact mechanics happen to trust it for.
+        contact mechanics happen to trust it for. Each face is shaded by its
+        own facet normal against the current camera (see ``_lit_color``), the
+        same treatment the stock mesh gets, so the disc reads as a lit solid
+        rather than a flat colour swatch.
         """
 
         def vertex(x_offset: float, tangential_offset: float, depth: float) -> tuple[float, float, float]:
@@ -842,7 +1032,8 @@ class Forge3DPreview(ttk.Frame):
 
         def fill_polygon(points: Sequence[tuple[float, float, float]]) -> None:
             coordinates = [value for point in points for value in project(*point)]
-            self.canvas.create_polygon(*coordinates, fill=color, outline="#fff0a3", width=1, stipple=stipple)
+            lit = _lit_color(color, _quad_normal(points), view_depth)
+            self.canvas.create_polygon(*coordinates, fill=lit, outline="#fff0a3", width=1, stipple=stipple)
 
         back_depth = depth_mm + thickness_mm
 
@@ -864,7 +1055,15 @@ class Forge3DPreview(ttk.Frame):
                 ]
             )
 
-    def _draw_lower_die(self, project) -> None:
+    def _die_tessellation_samples(self) -> int:
+        """Sample/side count for die contact-profile and disc-rim curves --
+        scales with the same "mesh quality" control the stock mesh already
+        uses, so raising it visibly sharpens the dies' own corner fillets and
+        disc roundness too, instead of only the stock looking any different.
+        """
+        return max(8, min(48, self.mesh_quality // 2))
+
+    def _draw_lower_die(self, project, view_depth) -> None:
         """The lower die (the one with prescribed geometry): the only die that animates.
 
         It does not actually move in real life -- the billet's X/Y/rotation
@@ -891,7 +1090,7 @@ class Forge3DPreview(ttk.Frame):
         corner_radius = float(metadata.get("die_corner_radius_mm", 0.0) or 0.0)
         die_length = metadata.get("die_length_mm")
         axial_half_length = die_length / 2.0 if die_length is not None else max(0.75, self.stock_radius * 0.3)
-        contact_profile = die_contact_profile(die_width, corner_radius, support, samples=10)
+        contact_profile = die_contact_profile(die_width, corner_radius, support, samples=self._die_tessellation_samples())
         if contact_profile is None:
             plate_half_width = self.stock_radius * 1.8
             contact_profile = ((-plate_half_width, support), (plate_half_width, support))
@@ -900,11 +1099,11 @@ class Forge3DPreview(ttk.Frame):
         block_depth = max(self.stock_radius * 1.4, 4.0)
         back_profile = tuple((offset, depth + block_depth) for offset, depth in contact_profile)
         self._draw_solid_profile_prism(
-            project, section.x_model_mm, axial_half_length, normal_y, normal_z, tangent_y, tangent_z,
+            project, view_depth, section.x_model_mm, axial_half_length, normal_y, normal_z, tangent_y, tangent_z,
             contact_profile, back_profile, self.die,
         )
 
-    def _draw_upper_die(self, project) -> None:
+    def _draw_upper_die(self, project, view_depth) -> None:
         """The upper die: never moves in this view, but must be drawn as a
         real, sized circular disc actually touching wherever the material
         currently sits on its side.
@@ -937,9 +1136,9 @@ class Forge3DPreview(ttk.Frame):
         # strike's commanded depth is trusted to apply, not a claim that the
         # tool itself is somehow physically smaller or clipped, so the
         # rendered tool is decoupled from it and always shown at full size.
-        rim = disc_rim_profile(upper_die_radius, upper_die_radius, sides=24)
+        rim = disc_rim_profile(upper_die_radius, upper_die_radius, sides=self._die_tessellation_samples())
         self._draw_solid_disc(
-            project, section.x_model_mm, rim,
+            project, view_depth, section.x_model_mm, rim,
             -anvil_support, -plate_thickness, normal_y, normal_z, tangent_y, tangent_z,
             self.upper_die, stipple="gray50",
         )
@@ -1108,6 +1307,9 @@ class ToolpathApp(tk.Tk):
     DIE_SHAPE_RECTANGULAR = "Full rectangular (sharp edge)"
     DIE_SHAPE_RADIUSED = "Radiused edge"
 
+    SIM_ENGINE_JAXFEM = "JAX-FEM (elastoplastic FEM)"
+    SIM_ENGINE_GENESIS = "Genesis (MPM)"
+
     def __init__(self) -> None:
         super().__init__()
         self.title("LCAF Toolpath Slicer")
@@ -1157,6 +1359,15 @@ class ToolpathApp(tk.Tk):
         self.stock_length_info = tk.StringVar(
             value="Recommended stock length appears here after Generate preview."
         )
+
+        self.sim_engine = tk.StringVar(value=self.SIM_ENGINE_JAXFEM)
+        self.sim_output_dir = tk.StringVar(value="")
+        self.sim_status = tk.StringVar(
+            value="Generate (or export) a plan above, then choose an engine and run."
+        )
+        self._sim_process: subprocess.Popen | None = None
+        self._sim_log_queue: queue.Queue[str] = queue.Queue()
+        self._sim_poll_job: str | None = None
 
         self._build_layout()
 
@@ -1463,6 +1674,69 @@ class ToolpathApp(tk.Tk):
             quality_row, text="Show dies", variable=self.show_dies, command=self._on_show_dies_changed,
         ).pack(side="left", padx=(18, 0))
 
+        sim_box = ttk.LabelFrame(
+            shell,
+            text="5. Physics simulation (JAX-FEM / Genesis -- runs the same plan the computational-geometry preview above shows)",
+            padding=10,
+        )
+        sim_box.pack(fill="x", pady=(0, 10))
+        sim_row = ttk.Frame(sim_box)
+        sim_row.pack(fill="x")
+        ttk.Label(sim_row, text="Engine").pack(side="left")
+        ttk.Combobox(
+            sim_row,
+            textvariable=self.sim_engine,
+            values=(self.SIM_ENGINE_JAXFEM, self.SIM_ENGINE_GENESIS),
+            state="readonly",
+            width=28,
+        ).pack(side="left", padx=(6, 18))
+        ttk.Label(sim_row, text="Output folder").pack(side="left")
+        ttk.Entry(sim_row, textvariable=self.sim_output_dir, width=42).pack(side="left", padx=(6, 4))
+        ttk.Button(sim_row, text="Browse…", command=self._choose_sim_output_dir).pack(side="left")
+        sim_actions = ttk.Frame(sim_box)
+        sim_actions.pack(fill="x", pady=(8, 0))
+        self.run_sim_button = ttk.Button(
+            sim_actions, text="Run physics simulation", command=self._run_physics_simulation
+        )
+        self.run_sim_button.pack(side="left")
+        self.stop_sim_button = ttk.Button(
+            sim_actions, text="Stop", command=self._stop_physics_simulation, state="disabled"
+        )
+        self.stop_sim_button.pack(side="left", padx=(8, 0))
+        ttk.Button(sim_actions, text="Open output folder", command=self._open_sim_output_dir).pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Label(sim_actions, textvariable=self.sim_status, foreground="#9fb0c9", wraplength=760).pack(
+            side="left", padx=(14, 0)
+        )
+        sim_log_row = ttk.Frame(sim_box)
+        sim_log_row.pack(fill="both", pady=(8, 0))
+        self.sim_log = tk.Text(
+            sim_log_row,
+            height=8,
+            bg="#0b1220",
+            fg="#c9d6ec",
+            insertbackground="#c9d6ec",
+            relief="flat",
+            wrap="none",
+            state="disabled",
+        )
+        sim_log_scroll = ttk.Scrollbar(sim_log_row, orient="vertical", command=self.sim_log.yview)
+        self.sim_log.configure(yscrollcommand=sim_log_scroll.set)
+        self.sim_log.pack(side="left", fill="both", expand=True)
+        sim_log_scroll.pack(side="left", fill="y")
+        ttk.Label(
+            sim_box,
+            text=(
+                "Runs lcaf.simulation.JAXFEM.toolpath_forge / lcaf.simulation.Genesis.GenesisForge as a local "
+                "subprocess against the currently generated plan -- still fully offline, no LinuxCNC connection. "
+                "Both require their own heavy dependencies (jax/jax-fem or genesis-world/torch) on whatever "
+                "machine runs this UI; see docs/physics_simulation.md if the log below reports them missing."
+            ),
+            foreground="#9fb0c9",
+            wraplength=1040,
+        ).pack(fill="x", pady=(6, 0))
+
         self.view_notebook = ttk.Notebook(shell)
         self.view_notebook.pack(fill="both", expand=True)
         self.preview = ForgePreview(self.view_notebook)
@@ -1728,6 +2002,172 @@ class ToolpathApp(tk.Tk):
             "Load the file into ForgeBrain only after reviewing the limits and proving the process.",
             parent=self,
         )
+
+    # -- Physics simulation (section 5) --------------------------------
+    #
+    # Runs lcaf.simulation.JAXFEM.toolpath_forge / lcaf.simulation.Genesis.
+    # GenesisForge as a local subprocess against the plan currently shown
+    # above -- never in-process, since both pull in heavy, not-always-
+    # installed dependencies (jax/jax-fem, genesis-world/torch) this
+    # otherwise dependency-free UI module must not require just to open
+    # (see the module docstring). A background thread pumps the child
+    # process's stdout into a queue; only the Tk main-loop-driven
+    # _poll_sim_process ever touches a widget, since Tkinter itself is not
+    # thread-safe.
+
+    @staticmethod
+    def _repo_root() -> Path:
+        return Path(__file__).resolve().parents[3]
+
+    def _default_sim_output_dir(self) -> Path:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        engine_slug = "jaxfem" if self.sim_engine.get() == self.SIM_ENGINE_JAXFEM else "genesis"
+        return self._repo_root() / "toolpaths" / "sim_runs" / f"{engine_slug}_{stamp}"
+
+    def _choose_sim_output_dir(self) -> None:
+        initial = self.sim_output_dir.get() or str(self._repo_root() / "toolpaths" / "sim_runs")
+        Path(initial).mkdir(parents=True, exist_ok=True)
+        chosen = filedialog.askdirectory(
+            title="Choose physics simulation output folder", initialdir=initial, parent=self
+        )
+        if chosen:
+            self.sim_output_dir.set(chosen)
+
+    def _append_sim_log(self, text: str) -> None:
+        self.sim_log.configure(state="normal")
+        self.sim_log.insert("end", text)
+        self.sim_log.see("end")
+        self.sim_log.configure(state="disabled")
+
+    def _run_physics_simulation(self) -> None:
+        if self._sim_process is not None:
+            messagebox.showinfo(
+                "Simulation running", "A simulation is already running -- stop it first.", parent=self
+            )
+            return
+        if self.plan is None:
+            self._generate()
+        if self.plan is None:
+            return
+        if not self.plan.operations:
+            messagebox.showerror("Nothing to simulate", "The current plan has no operations.", parent=self)
+            return
+
+        output_dir = Path(self.sim_output_dir.get()) if self.sim_output_dir.get() else self._default_sim_output_dir()
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            messagebox.showerror("Could not create output folder", str(error), parent=self)
+            return
+        self.sim_output_dir.set(str(output_dir))
+
+        jsonl_path = output_dir / "toolpath.jsonl"
+        try:
+            self.plan.write_jsonl(jsonl_path)
+        except OSError as error:
+            messagebox.showerror("Could not write toolpath JSONL", str(error), parent=self)
+            return
+
+        repo_root = self._repo_root()
+        src_dir = repo_root / "src"
+        engine = self.sim_engine.get()
+        if engine == self.SIM_ENGINE_JAXFEM:
+            command = [
+                sys.executable, "-m", "lcaf.simulation.JAXFEM.toolpath_forge",
+                str(jsonl_path), "--out", str(output_dir),
+            ]
+        else:
+            command = [
+                sys.executable, "-m", "lcaf.simulation.Genesis.GenesisForge",
+                "--jsonl", str(jsonl_path), "--workdir", str(output_dir),
+            ]
+
+        env = dict(os.environ)
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(src_dir) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+
+        self.sim_log.configure(state="normal")
+        self.sim_log.delete("1.0", "end")
+        self.sim_log.configure(state="disabled")
+        self._append_sim_log(f"$ {' '.join(command)}\n\n")
+
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(repo_root),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as error:
+            messagebox.showerror("Could not start simulation", str(error), parent=self)
+            return
+
+        self._sim_process = process
+        self.sim_status.set(f"Running {engine} on {len(self.plan.operations)} operations…")
+        self.run_sim_button.configure(state="disabled")
+        self.stop_sim_button.configure(state="normal")
+
+        def _pump_output() -> None:
+            assert process.stdout is not None
+            for line in process.stdout:
+                self._sim_log_queue.put(line)
+            process.stdout.close()
+
+        threading.Thread(target=_pump_output, daemon=True).start()
+        self._sim_poll_job = self.after(150, self._poll_sim_process)
+
+    def _poll_sim_process(self) -> None:
+        try:
+            while True:
+                line = self._sim_log_queue.get_nowait()
+                self._append_sim_log(line)
+        except queue.Empty:
+            pass
+
+        process = self._sim_process
+        if process is None:
+            return
+
+        exit_code = process.poll()
+        if exit_code is None:
+            self._sim_poll_job = self.after(150, self._poll_sim_process)
+            return
+
+        self._sim_process = None
+        self.run_sim_button.configure(state="normal")
+        self.stop_sim_button.configure(state="disabled")
+        if exit_code == 0:
+            self.sim_status.set(f"Finished — output in {self.sim_output_dir.get()}")
+        else:
+            self.sim_status.set(f"Simulation exited with code {exit_code} — see log for details.")
+
+    def _stop_physics_simulation(self) -> None:
+        process = self._sim_process
+        if process is None:
+            return
+        process.terminate()
+        self.sim_status.set("Stopping…")
+
+    def _open_sim_output_dir(self) -> None:
+        output_dir = self.sim_output_dir.get()
+        if not output_dir or not Path(output_dir).exists():
+            messagebox.showinfo(
+                "No output yet", "Run a simulation first, or choose an existing output folder.", parent=self
+            )
+            return
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(output_dir)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", output_dir])
+            else:
+                subprocess.Popen(["xdg-open", output_dir])
+        except OSError as error:
+            messagebox.showerror("Could not open folder", str(error), parent=self)
+
 
 def main() -> None:
     ToolpathApp().mainloop()

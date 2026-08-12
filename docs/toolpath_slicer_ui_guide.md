@@ -80,8 +80,23 @@ orientation.
 A **Show dies** checkbox next to the mesh-quality slider hides both dies in
 both tabs, leaving only the red deforming geometry and the green target
 visible, if you want an unobstructed view of the deformation itself. The same
-slider sets how many radial samples the deformed-geometry preview uses --
-higher values render a smoother deformed surface at some extra redraw cost.
+slider controls every tessellation the 3D view draws, not just the stock's
+own radial sample count: raising it also smooths the dies' own corner
+fillets/disc roundness and inserts extra interpolated stations between the
+plan's own real strike stations to soften axial faceting on a short part --
+previously only the circumferential resolution scaled with this control, so
+a coarsely-sliced part could look just as blocky at the highest setting as
+the lowest. Higher values cost some extra redraw time.
+
+The 3D view's stock mesh is shaded, not flat-filled: each facet is lit by its
+own orientation to the current camera (so the lighting turns naturally as you
+rotate/roll the view), and any patch where the local growth pass (see
+[Die geometry](toolpath_slicer.md#die-geometry)) has actually pushed material
+past the pristine stock radius is tinted a warm highlight, so flash reads as
+visibly displaced material rather than being indistinguishable from
+undisturbed stock. The mesh also caps both ends (and the trim-allowance
+stub's own far end) with a solid, lit face, so rotating to look down the bore
+shows a real solid bar rather than a hollow, open-ended shell.
 
 An unconfigured lower-die length keeps every strike's *rigid* effect
 confined to exactly the one segment it targets -- nothing is forced to that
@@ -321,6 +336,32 @@ unaffected by material and are all `ForgeBrain.load_jsonl()` actually reads.
 The separate force estimate is never written into this file; read it from
 the **Force estimate** tab, or from the CLI's own printed peak-force line.
 
+## Running a physics simulation on the plan (section 5)
+
+**5. Physics simulation** runs the JAX-FEM or Genesis backend directly
+against whatever plan **Generate preview** produced -- writing it to
+`<output folder>/toolpath.jsonl` and launching that engine as a local
+subprocess, with its output streamed live into the log panel below. This
+is still fully offline: no LinuxCNC connection is made, same as the rest
+of this UI. Choose an engine, optionally **Browse…** to an output folder
+(a fresh timestamped one under `toolpaths/sim_runs/` is used otherwise),
+then **Run physics simulation**; **Stop** ends it early, and **Open output
+folder** opens wherever its VTK/video/CSV output landed. If the log
+reports the engine's own dependencies (`jax`/`jax-fem`, or
+`genesis-world`/`torch`) are not installed, see
+[physics_simulation.md](physics_simulation.md) for install steps -- this
+UI itself never requires either to open or to use sections 1-4.
+
+Unlike the computational-geometry preview above (an exact geometric
+construction with no physics), both backends actually solve an
+elastoplastic (JAX-FEM) or MPM (Genesis) model of the strikes -- at real,
+often substantial, computational cost, and with their own separate scope
+limits documented in [physics_simulation.md](physics_simulation.md). Treat
+a physics run the same way as the geometric preview: a planning/review
+aid, not a substitute for physical proving.
+
 For the controller semantics and CLI usage, see
 [toolpath_slicer.md](toolpath_slicer.md). For the supplied geometries, see
-[examples/README.md](../examples/README.md).
+[examples/README.md](../examples/README.md). For running JAX-FEM/Genesis
+directly against a JSONL toolpath from the command line instead of this
+UI, see [physics_simulation.md](physics_simulation.md).

@@ -29,7 +29,7 @@ telemetry/telemetry.py --> control/forge_brain.py                     |
 utils/toolpath.py contains utils for toolpath and operation path classes used by 
 motion_coordinator.py forge_brain.py and will be used by adaptive planner.py
 
-adaption/simulation currently contains MPM and FEM simulations used to represent this forge. It is using JAX-FEM for FEM and Genesis for MPM 
+simulation/ (src/lcaf/simulation, a top-level package alongside adaption/, not nested inside it) contains MPM and FEM simulations used to represent this forge. It is using JAX-FEM for FEM and Genesis for MPM. Both can now run directly against a prescribed JSONL toolpath (the same file ForgeBrain.load_jsonl() executes) and are launchable from the toolpath slicer GUI -- see docs/physics_simulation.md.
         
 
 # main.py

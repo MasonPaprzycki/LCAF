@@ -127,7 +127,7 @@ import genesis as gs
 # standard python imports
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
-import os, csv, copy
+import argparse, os, csv, copy
 
 # numerical computing packages and visualization libraries
 import numpy as np
@@ -148,8 +148,63 @@ from scipy.ndimage import gaussian_filter
 import cv2
 from skimage.measure import marching_cubes
 
+# lcaf.simulation.toolpath_io/material_properties are dependency-free
+# (json/dataclasses/numpy only -- see their own module docstrings), so
+# importing them here does not add any new hard dependency to this script.
+from lcaf.simulation.toolpath_io import load_toolpath
+from lcaf.simulation.material_properties import resolve_elastoplastic_properties
 
-# output directorys 
+
+##########################################################################
+# CLI / JSONL TOOLPATH
+##########################################################################
+# By default (no --jsonl) this script runs exactly the same hardcoded
+# two-strike demo it always has -- see TOOL_PATH below. Passing --jsonl
+# instead drives every STRIKE operation in that file (the same JSONL
+# lcaf.toolpathing exports and ForgeBrain.load_jsonl() executes on the
+# real machine -- see docs/toolpath_slicer.md, docs/state_machine.md)
+# through this exact simulation pipeline: same scene/remesh/rendering
+# code, only cfg/steel/TOOL_PATH below are derived from the file instead
+# of hardcoded.
+##########################################################################
+
+def _parse_cli_args():
+    parser = argparse.ArgumentParser(
+        description="Genesis MPM forging simulation -- runs the built-in two-strike "
+        "demo by default, or every STRIKE operation in a JSONL toolpath when --jsonl "
+        "is given."
+    )
+    parser.add_argument(
+        "--jsonl", type=str, default=None,
+        help="JSONL toolpath file to simulate (see docs/toolpath_slicer.md); omit to "
+        "run the built-in demo tool path unchanged.",
+    )
+    parser.add_argument(
+        "--workdir", type=str, default=".",
+        help="Directory this script's own relative output/ tree is created under -- "
+        "lets multiple runs (e.g. from the toolpath slicer GUI) target separate "
+        "output folders without colliding. Defaults to the current directory "
+        "(existing behaviour: writes directly to ./output).",
+    )
+    # argparse.parse_known_args ignores any extra args a calling GUI/launcher
+    # may pass through, rather than erroring on them.
+    args, _unknown = parser.parse_known_args()
+    return args
+
+
+_ARGS = _parse_cli_args()
+
+if _ARGS.workdir not in (".", "", None):
+    os.makedirs(_ARGS.workdir, exist_ok=True)
+    os.chdir(_ARGS.workdir)
+
+# Parsed once, reused below for cfg/steel/TOOL_PATH construction.
+_LOADED_TOOLPATH = load_toolpath(_ARGS.jsonl) if _ARGS.jsonl else None
+if _LOADED_TOOLPATH is not None and not _LOADED_TOOLPATH.strikes:
+    raise SystemExit(f"No STRIKE operations found in {_ARGS.jsonl}")
+
+
+# output directorys
 for d in (
     "output",
     "output/particles",
@@ -579,29 +634,79 @@ class Tool:
         )
 
 
-#instantiate configurations 
+#instantiate configurations
 
-cfg = ForgeConfig(
-    billet_x=1.0 * INCH,
-    billet_y=1.0 * INCH,
-    billet_z=3.0 * INCH,
+# Machine axis convention (docs/toolpath_slicer.md): X is the billet's long
+# axis, Y/Z are the two cross-sectional radial directions the lower/upper
+# dies act along -- exactly the convention this file's own TOOL_PATH demo
+# already uses (translate_x slides along the rod, rotate about the "x"
+# axis presents a different cross-sectional face to the fixed vertical
+# punch). A --jsonl run sizes the billet/anvil/punch from the plan's own
+# stock radius and first strike's die geometry instead of the hardcoded
+# 1x1x3in demo stub; anything not covered here (billet_x, the local
+# segment's starting axial length) is only a seed for the very first
+# scene build -- every strike remeshes from the actual captured geometry
+# afterward regardless (see remesh_scene()).
+if _LOADED_TOOLPATH is not None:
+    _first_strike = _LOADED_TOOLPATH.strikes[0]
+    _stock_radius_mm = _LOADED_TOOLPATH.stock_radius_mm
+    _stock_diam_m = 2.0 * _stock_radius_mm / 1000.0
+    _seg_len_mm = max(_first_strike.segment_x_end_mm - _first_strike.segment_x_start_mm, 1.0)
+    _upper_die_radius_mm = _first_strike.upper_die_radius_mm or _stock_radius_mm
+    _die_width_mm = _first_strike.die_width_mm or _stock_radius_mm
+    _die_length_mm = _first_strike.die_length_mm or _seg_len_mm
 
-    anvil_x=4.0 * INCH,
-    anvil_y=4.0 * INCH,
-    anvil_thickness=0.5 * INCH,
+    cfg = ForgeConfig(
+        billet_x=_seg_len_mm / 1000.0,
+        billet_y=_stock_diam_m,
+        billet_z=_stock_diam_m,
 
-    punch_x=2.0 * INCH,
-    punch_y=2.0 * INCH,
-    punch_thickness=0.5 * INCH,
-)
+        anvil_x=max(_die_length_mm, 2.0 * _stock_radius_mm) / 1000.0,
+        anvil_y=max(_die_width_mm, 2.0 * _stock_radius_mm) / 1000.0,
+        anvil_thickness=0.5 * INCH,
+
+        punch_x=2.0 * _upper_die_radius_mm / 1000.0,
+        punch_y=2.0 * _upper_die_radius_mm / 1000.0,
+        punch_thickness=0.5 * INCH,
+    )
+else:
+    cfg = ForgeConfig(
+        billet_x=1.0 * INCH,
+        billet_y=1.0 * INCH,
+        billet_z=3.0 * INCH,
+
+        anvil_x=4.0 * INCH,
+        anvil_y=4.0 * INCH,
+        anvil_thickness=0.5 * INCH,
+
+        punch_x=2.0 * INCH,
+        punch_y=2.0 * INCH,
+        punch_thickness=0.5 * INCH,
+    )
 
 solver_cfg = SolverConfig()
 
-steel = MaterialConfig(
-    E=20e9,
-    nu=0.30,
-    rho=7700.0,
-)
+# Material: lcaf.simulation.material_properties resolves the same
+# material/temperature the JSONL's own metadata carries (set by
+# lcaf.toolpathing.material -- the same picker the toolpath slicer GUI
+# uses) into E/nu/rho; see that module's docstring for how rough an
+# estimate these are. Falls back to this script's own original hot-steel
+# placeholder when running the built-in demo (no --jsonl).
+if _LOADED_TOOLPATH is not None:
+    _material_props = resolve_elastoplastic_properties(
+        _LOADED_TOOLPATH.material, _first_strike.target_temperature_c
+    )
+    steel = MaterialConfig(
+        E=_material_props.young_modulus_pa,
+        nu=_material_props.poisson_ratio,
+        rho=_material_props.density_kg_m3,
+    )
+else:
+    steel = MaterialConfig(
+        E=20e9,
+        nu=0.30,
+        rho=7700.0,
+    )
 
 
 ###############################################################
@@ -1134,34 +1239,112 @@ def rotate_billet_via_mesh(
 #   3. Second punch strike (with 1 intra-strike remesh)
 # #############################################################
 
-TOOL_PATH: List[ToolPathStep] = [
-    ToolPathStep(
-        kind="punch",
-        strike_cfg=StrikeConfig(
-            down_dist_m=0.0381,
-            up_dist_m=0.0381,
-            velocity_ms=0.5,
-            n_steps=None,
-            punch_remesh_times=1,
+def _build_tool_path_from_jsonl(loaded) -> List[ToolPathStep]:
+    """Expand every STRIKE operation in a loaded JSONL toolpath into this
+    file's own translate/rotate/punch ToolPathStep vocabulary, in file
+    order (the same order ForgeBrain/MotionCoordinator execute them in --
+    see docs/state_machine.md's EXECUTE_OPERATION).
+
+    Mirrors MotionCoordinator's own retract/rotate/move sequence
+    (docs/state_machine.md's Motion Coordinator HFSM) at the level this
+    simulation actually models: a rotate step whenever the commanded
+    rotation changes, a translate step whenever the commanded X changes
+    (world X here already matches machine X -- see the axis-convention
+    note above cfg's own construction), then a punch step.
+
+    ``radial_reduction_mm`` (see StrikeSpec's own docstring) is the
+    *cumulative* reduction at a strike's own (segment, rotation) as of that
+    pass, not a delta -- multiple passes at the same spot (a deep
+    reduction split across several retract/re-strike passes, see
+    docs/toolpath_slicer.md) are tracked here per (segment_index,
+    rotation) so each pass's punch only presses the *additional* depth
+    beyond whatever the previous pass at that same spot already reached,
+    rather than re-pressing from the pristine surface every time.
+    """
+    steps: List[ToolPathStep] = []
+    current_x_mm = 0.0
+    current_rotation_deg = 0.0
+    applied_reduction_by_key: dict = {}
+
+    for strike in loaded.strikes:
+        if abs(strike.rotation_deg - current_rotation_deg) > 1e-6:
+            steps.append(
+                ToolPathStep(
+                    kind="rotate",
+                    angle_deg=strike.rotation_deg - current_rotation_deg,
+                    axis="x",
+                )
+            )
+            current_rotation_deg = strike.rotation_deg
+
+        if abs(strike.x_mm - current_x_mm) > 1e-6:
+            steps.append(
+                ToolPathStep(
+                    kind="translate",
+                    translate_x=(strike.x_mm - current_x_mm) / 1000.0,
+                )
+            )
+            current_x_mm = strike.x_mm
+
+        key = (strike.segment_index, round(strike.rotation_deg, 3))
+        previously_applied_mm = applied_reduction_by_key.get(key, 0.0)
+        delta_mm = strike.radial_reduction_mm - previously_applied_mm
+        applied_reduction_by_key[key] = strike.radial_reduction_mm
+
+        if delta_mm <= 1e-6:
+            # Nothing further to press at this exact spot (a duplicate or
+            # non-increasing pass) -- skip rather than issue a zero-depth
+            # strike that would only cost a wasted remesh.
+            continue
+
+        stroke_m = delta_mm / 1000.0
+        steps.append(
+            ToolPathStep(
+                kind="punch",
+                strike_cfg=StrikeConfig(
+                    down_dist_m=stroke_m,
+                    up_dist_m=stroke_m,
+                    velocity_ms=0.5,
+                    n_steps=None,
+                    punch_remesh_times=1,
+                ),
+            )
+        )
+
+    return steps
+
+
+if _LOADED_TOOLPATH is not None:
+    TOOL_PATH: List[ToolPathStep] = _build_tool_path_from_jsonl(_LOADED_TOOLPATH)
+else:
+    TOOL_PATH: List[ToolPathStep] = [
+        ToolPathStep(
+            kind="punch",
+            strike_cfg=StrikeConfig(
+                down_dist_m=0.0381,
+                up_dist_m=0.0381,
+                velocity_ms=0.5,
+                n_steps=None,
+                punch_remesh_times=1,
+            ),
         ),
-    ),
-    ToolPathStep(
-        kind="translate",
-        translate_x=1.0 * INCH,   # slide 1 inch along world X
-        translate_y=0.0,
-        translate_z=0.0,
-    ),
-    ToolPathStep(
-        kind="punch",
-        strike_cfg=StrikeConfig(
-            down_dist_m=0.0381,
-            up_dist_m=0.0381,
-            velocity_ms=0.5,
-            n_steps=None,
-            punch_remesh_times=1,
+        ToolPathStep(
+            kind="translate",
+            translate_x=1.0 * INCH,   # slide 1 inch along world X
+            translate_y=0.0,
+            translate_z=0.0,
         ),
-    ),
-]
+        ToolPathStep(
+            kind="punch",
+            strike_cfg=StrikeConfig(
+                down_dist_m=0.0381,
+                up_dist_m=0.0381,
+                velocity_ms=0.5,
+                n_steps=None,
+                punch_remesh_times=1,
+            ),
+        ),
+    ]
 
 # Fill in default n_steps from SolverConfig where not overridden
 for _step in TOOL_PATH:

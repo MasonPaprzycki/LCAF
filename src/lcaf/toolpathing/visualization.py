@@ -32,12 +32,48 @@ actually spreads out from under a die rather than shrinking.
   prevents bulging past where the billet already rests); outside it, the
   anvil is simply not there.
 
-Bulge growth is a smooth, bounded *relaxation toward the target* -- not a
-volume-conservation solve. Each affected ray moves a fraction of the way
-from wherever it currently sits toward the target's own known boundary in
-that exact direction, whether that means growing (material spilling
-sideways from a narrow die) or shrinking (a neighbouring station easing
-toward its own smaller eventual value ahead of its own dedicated strike):
+Two distinct effects act in the halo immediately around every strike's own
+rigid footprint, applied in sequence, and both are strictly confined to
+that same footprint's own margin (see ``_MIN_MARGIN_FRACTION``,
+``_FORWARD_REACH_MULTIPLIER`` below) -- neither ever reaches a station or
+angle the rigid footprint plus its margin does not itself cover:
+
+1. **Target-directed relaxation** (below) -- a smooth, bounded blend
+   toward wherever this exact ray's own final target sits, whether that
+   means growing or (the overwhelmingly common case) shrinking. This is
+   what lets angles no rotation ever directly, rigidly strikes (the
+   corners between two adjacent die faces, say) still converge onto the
+   target given enough strikes/cycles -- see ``find_sufficient_cycles``.
+2. **Local, volume-conserving growth** (``_apply_strike_3d``'s own final
+   pass) -- applied *after* the relaxation above, only on the striking
+   die's own hemisphere (the anvil never actively displaces material --
+   see that pass's own comments): the exact cross-sectional area the
+   die's rigid clip removed this strike reappears, in full, as a genuine
+   radius *increase* on the rays immediately around it -- mostly forward
+   along +X, fading into -X and tangentially, using the same weight shape
+   as the relaxation above so it stays continuous with its surroundings.
+   Unlike the relaxation, this growth is not capped at the target ring: a
+   real strike can genuinely bulge material out past the original stock
+   surface right next to it (forge-temperature "flash"), corrected exactly
+   once that station's own dedicated strike eventually arrives, by the
+   rigid clip, regardless of how far any earlier growth pushed it. A ray
+   already at or below its own final target is skipped -- it has already
+   been placed there (by an earlier direct strike or by relaxation) and
+   must not be pushed back up by a later, unrelated strike elsewhere on
+   the billet that merely happens to reach it too. A hard ceiling
+   (``_MAX_GROWTH_RADIUS_FRACTION`` of ``stock_radius_mm``) bounds how far
+   several different strikes' own growth passes can pile onto the same
+   ray in total, the same way real flash is bounded by how much material
+   is actually available to spill outward.
+
+The target-directed relaxation itself is not a volume-conservation solve
+(the growth pass above is what actually conserves area, exactly, per
+strike). Each affected ray moves a fraction of the way from wherever it
+currently sits toward the target's own known boundary in that exact
+direction, whether that means growing (material spilling sideways from a
+narrow die, before the growth pass above existed to do this properly) or
+shrinking (a neighbouring station easing toward its own smaller eventual
+value ahead of its own dedicated strike):
 
     new_radius = radius + weight * closure_fraction * (target_radius - radius)
 
@@ -131,6 +167,26 @@ _MIN_MARGIN_FRACTION = 0.12
 # of the billet than it does toward the clamp, along X -- see the module
 # docstring's discussion of forward-biased propagation.
 _FORWARD_REACH_MULTIPLIER = 6.0
+
+# Local growth (see "Local, volume-conserving growth" in _apply_strike_3d)
+# reaches only this fraction as far, tangentially and axially, as the
+# target-directed relaxation's own margin -- real forge-temperature flash
+# bulges right next to a die's own edge, not gradually across the same wide
+# halo the multi-cycle convergence relaxation needs to reach corner regions
+# no rotation directly strikes. A narrower, separate reach keeps growth from
+# competing with that far-field convergence at all.
+_GROWTH_MARGIN_FRACTION = 0.35
+
+# A hard ceiling on how far local growth may ever inflate a ray, as a
+# multiple of stock_radius_mm -- independent of how many different
+# operations' own growth passes happen to reach the same ray over a full
+# replay. Local growth is normalised to conserve area *within one strike*,
+# but nothing stops several different strikes/rotations from each reaching
+# the same nearby ray in turn; this bounds the worst-case pile-up to a
+# modest, still visually-legible bulge instead of unbounded accumulation,
+# the same way real flash is bounded by how much material is actually
+# available to spill outward.
+_MAX_GROWTH_RADIUS_FRACTION = 1.20
 
 
 def die_cap(
@@ -643,6 +699,15 @@ def _apply_strike_3d(
     in_footprint = [[False] * segment_count for _ in range(station_count)]
     touched: set[int] = set()
 
+    # Cross-sectional area the disc's rigid clip actually removes this
+    # strike (mm^2, a proper polar sector-area difference -- see
+    # "Local, volume-conserving growth" below), tallied as the clip itself
+    # runs. The anvil's own rigid clip, by construction, can never remove
+    # any area (its cap is stock_radius_mm and every ray starts there), so
+    # there is nothing analogous to tally on that side.
+    removed_area_mm2 = 0.0
+    angular_step = 2.0 * math.pi / segment_count
+
     # --- Striking die: a flat-faced circular disc, its lens-shaped taper
     # additionally cut off at disc_axial_half_length (+ margin) from the
     # segment it targets. The rigid reach itself (disc_axial_half_length)
@@ -667,9 +732,12 @@ def _apply_strike_3d(
             alignment = math.sin(delta)
             if alignment <= 1e-9:
                 continue  # this ray is on the anvil's side (or tangent).
-            clipped = _die_clip_radius(row[index], alignment, math.cos(delta), support_mm, half_width, 0.0)
+            old_radius = row[index]
+            clipped = _die_clip_radius(old_radius, alignment, math.cos(delta), support_mm, half_width, 0.0)
             if clipped is not None:
                 row[index] = clipped
+                if clipped < old_radius:
+                    removed_area_mm2 += 0.5 * (old_radius * old_radius - clipped * clipped) * angular_step
             if abs(row[index] * math.cos(delta)) <= half_width + 1e-9:
                 footprint_row[index] = True
 
@@ -775,6 +843,95 @@ def _apply_strike_3d(
                 current = row[index]
                 row[index] = current + weight * effective_closure_fraction * (target_row[index] - current)
 
+    # --- Local, volume-conserving growth: the cross-sectional area
+    # removed_area_mm2 above tallied is not deleted -- it reappears as a
+    # genuine radius *increase* on the rays immediately around the strike,
+    # on the die's own hemisphere only (the anvil never actively displaces
+    # anything -- see removed_area_mm2's own definition above). This is a
+    # real per-strike area conservation law, not a blend toward some other
+    # target: every eligible ray's share is normalised so the areas the
+    # rays gain, summed, equal removed_area_mm2 exactly, and it is applied
+    # on top of (after) the target-directed relaxation above, using the
+    # exact same axial/tangential raised-cosine weight shape -- so it stays
+    # continuous with its surroundings (see
+    # test_bulge_never_jumps_discontinuously_between_neighbouring_rays_or_stations)
+    # and reaches no further than that relaxation already does: mostly
+    # forward along +X (the same forward-propagation bias as everywhere
+    # else in this module), fading into -X and tangentially around the
+    # strike. Unlike the relaxation above, this growth is not capped at the
+    # target ring -- a real strike can genuinely bulge material out past
+    # the original stock surface right next to it (forge-temperature
+    # "flash"); whatever is still proud of the target once that station's
+    # own dedicated strike eventually arrives is corrected exactly then, by
+    # the rigid clip above, regardless of how far any earlier growth pushed
+    # it.
+    if removed_area_mm2 > 1e-9:
+        growth_targets: list[tuple[int, int, float]] = []
+        total_weight = 0.0
+        for station in touched_stations:
+            signed_offset = station_x[station] - center_x
+            axial_offset = abs(signed_offset)
+            # A deliberately narrower reach than the relaxation's own margin
+            # -- see _GROWTH_MARGIN_FRACTION -- so growth stays local to the
+            # strike instead of competing with far-field convergence.
+            margin = _GROWTH_MARGIN_FRACTION * margin_for(
+                signed_offset, disc_axial_margin_backward_mm, disc_axial_margin_forward_mm
+            )
+            axial_beyond = max(0.0, axial_offset - disc_axial_half_length)
+            if axial_beyond >= margin:
+                continue
+            axial_factor = (
+                1.0 if axial_beyond <= 0.0
+                else 0.5 * (1.0 + math.cos(math.pi * axial_beyond / margin))
+            )
+            half_width = disc_half_width_at(min(axial_offset, disc_axial_half_length))
+            influence_margin_disc_mm = _GROWTH_MARGIN_FRACTION * max(
+                2.0 * half_width * (2.0 * disc_tangential_bias) * reach_scale, margin_floor_mm
+            )
+            footprint_row = in_footprint[station]
+            row = new_grid[station]
+            target_row = target_radii_grid[station]
+            for index, theta in enumerate(angles):
+                if footprint_row[index]:
+                    continue
+                # A ray already at (or below) its own final target has
+                # already been placed there by some earlier, direct rigid
+                # strike (or has already relaxed onto a reducing target) --
+                # it has no more "spare" material above its own target left
+                # to still be mid-flight toward, so it must not be grown
+                # back up again by a later, unrelated strike elsewhere on
+                # the billet. Without this guard a ray correctly struck to
+                # its exact target by one rotation could be pushed back
+                # above it by a completely different rotation's own growth
+                # pass later in the same replay, since that later strike
+                # has no other way of knowing this ray was already finished.
+                if row[index] <= target_row[index] + 1e-9:
+                    continue
+                delta = theta + rotation_rad
+                if math.sin(delta) <= 1e-9:
+                    continue  # only the striking die's own hemisphere gains area here.
+                tangential = abs(row[index] * math.cos(delta))
+                tangential_beyond = tangential - half_width
+                if tangential_beyond <= 0.0:
+                    tangential_factor = 1.0
+                elif tangential_beyond < influence_margin_disc_mm:
+                    tangential_factor = 0.5 * (1.0 + math.cos(math.pi * tangential_beyond / influence_margin_disc_mm))
+                else:
+                    continue
+                weight = axial_factor * tangential_factor
+                if weight > 0.0:
+                    growth_targets.append((station, index, weight))
+                    total_weight += weight
+
+        if total_weight > 1e-9:
+            growth_ceiling_mm = stock_radius_mm * _MAX_GROWTH_RADIUS_FRACTION
+            for station, index, weight in growth_targets:
+                area_share_mm2 = removed_area_mm2 * (weight / total_weight)
+                row = new_grid[station]
+                current = row[index]
+                grown = math.sqrt(max(0.0, current * current + 2.0 * area_share_mm2 / angular_step))
+                row[index] = min(grown, growth_ceiling_mm)
+
     return new_grid
 
 
@@ -832,6 +989,23 @@ def _die_clip_radius(
         else:
             low = mid
     return high
+
+
+def interpolate_ring(ring_a: Sequence[Point2], ring_b: Sequence[Point2], t: float) -> tuple[Point2, ...]:
+    """Linearly blend two equal-length, identically-indexed rings of (y, z)
+    points -- e.g. two adjacent stations' own :func:`material_state` rows.
+
+    Purely a display-smoothing helper: it lets a renderer insert extra
+    "virtual" stations between two real, already-computed ones (see
+    ``lcaf.toolpathing.ui.Forge3DPreview``'s axial supersampling) without
+    touching the strike-planning stations or replaying any strikes -- the
+    planned coordinates and every physical quantity this module computes are
+    completely unaffected.
+    """
+    return tuple(
+        (y_a + (y_b - y_a) * t, z_a + (z_b - z_a) * t)
+        for (y_a, z_a), (y_b, z_b) in zip(ring_a, ring_b)
+    )
 
 
 def radial_resample(polygon: Sequence[Point2], radial_segments: int = 48) -> tuple[Point2, ...]:

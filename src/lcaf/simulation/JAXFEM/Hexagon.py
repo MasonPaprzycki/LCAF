@@ -478,12 +478,18 @@ def make_bc_info(
     # ── Die BC: top/side face of billet in active X region ───
     # Select nodes: in X range AND on the billet surface facing
     # the die (projection > d_face - NODE_BAND).
-    
-    #def die_face_loc(point):
-        #in_x = (point[0] >= x0 - ATOL) and (point[0] <= x1 + ATOL)
-        #proj = ny * (point[1] - y_centre) + nz * (point[2] - z_centre)
-        #on_face = proj >= (d_face - NODE_BAND)
-        #return in_x and on_face
+    #
+    # NOTE: this was previously commented out entirely while
+    # location_fns below still referenced die_face_loc by name --
+    # a NameError on the very first call. Restored (it is exactly
+    # what the surrounding comment above and the projection math in
+    # render_frame() already assume exists).
+
+    def die_face_loc(point):
+        in_x = (point[0] >= x0 - ATOL) and (point[0] <= x1 + ATOL)
+        proj = ny * (point[1] - y_centre) + nz * (point[2] - z_centre)
+        on_face = proj >= (d_face - NODE_BAND)
+        return in_x and on_face
 
     # Displacement components in Y and Z (die pushes inward
     # along -ny, -nz direction by disp_mag)
