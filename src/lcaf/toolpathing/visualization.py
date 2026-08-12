@@ -14,23 +14,12 @@ simply deleted: it relaxes smoothly into the immediately adjacent stations
 (axially) and angles (tangentially), the way forge-temperature steel
 actually spreads out from under a die rather than shrinking.
 
-- The **striking die** (the +normal side, machine +Z) is a flat-faced
-  **circular disc** of radius ``upper_die_radius_mm``, confined -- exactly
-  like every previous version of this planner -- to the one station the
-  operation targets: it never reaches a neighbouring station regardless of
-  how large ``upper_die_radius_mm`` is, so widening the *anvil's* own axial
-  reach (``die_length_mm``) can never make the striking die touch a station
-  it wasn't asked to. Its radius instead controls how far it reaches
-  *tangentially* at that one station: a tangential offset beyond
-  ``upper_die_radius_mm`` is simply outside the disc, exactly as a
-  tangential offset beyond the anvil's own half-width is outside it.
-- The **anvil** (the -normal side, machine -Z) never moves. It is the
-  rectangular prism described by ``die_width_mm``/``die_length_mm``
-  (optionally rounded at its tangential edges by ``die_corner_radius_mm``):
-  within that footprint it is an impenetrable displacement boundary holding
-  material at the original stock surface (it never reduces anything, only
-  prevents bulging past where the billet already rests); outside it, the
-  anvil is simply not there.
+- The **striking die** (the +normal side) and **fixed opposing die**
+  (the -normal side) use the same rectangular/radiused footprint defined by
+  ``die_width_mm``, ``die_length_mm``, and ``die_corner_radius_mm``. The
+  striking side moves to the commanded support while the opposing side stays
+  at the stock-side support.
+
 
 Two distinct effects act in the halo immediately around every strike's own
 rigid footprint, applied in sequence, and both are strictly confined to
@@ -132,13 +121,9 @@ constitutive/FEM model:
   warns rather than silently failing if it does not, within
   ``max_cycles``).
 
-Because the default ``upper_die_radius_mm`` (``stock_radius_mm``) always
-fully covers the target at the exact station it targets, the final shape
-(after enough strikes/cycles have run) still converges exactly to the
-target's own support envelope at that default, regardless of the configured
-anvil size -- an explicitly undersized ``upper_die_radius_mm`` is an honest
-exception to this: like a real round punch smaller than a face, it can
-legitimately leave parts of that face unstruck.
+The legacy ``upper_die_radius_mm`` field is still accepted when replaying
+older plans, but the current symmetric-tool model intentionally ignores it.
+Both sides are governed by the same tool-die footprint settings.
 """
 
 from __future__ import annotations
@@ -601,24 +586,13 @@ def _apply_strike_3d(
 
     Two rigid, finite footprints act on every strike:
 
-    - The **striking die** (+normal side) is a genuine flat-faced circular
-      disc of radius ``upper_die_radius_mm``: at axial offset ``a`` from the
-      strike its tangential half-width is ``sqrt(max(0, R**2 - a**2))``, the
-      same lens-shaped taper a real round punch has. That taper is
-      additionally cut off at ``disc_axial_half_length`` (+ margin) along X
-      -- by default the *whole width of the segment this strike targets*,
-      since a strike's target support is itself the numerical average of
-      the target across that whole segment, not one point -- so a disc
-      wider than its own segment is simply truncated by the segment
-      boundary, the way a real punch that overhangs its intended region
-      would only ever contact within that region. ``disc_axial_half_length``
-      is independent of ``die_length_mm`` (below, the anvil's own axial
-      reach) -- widening the anvil specifically must never change how far
-      the striking disc reaches.
-    - The **anvil** (-normal side) never moves; within its rectangular
-      footprint (``width_mm`` tangentially, ``axial_half_length`` --
-      from ``die_length_mm`` -- axially, blended at its tangential edges by
-      ``corner_radius_mm``) it is an impenetrable displacement boundary
+    - The **striking die** (+normal side) uses the configured tool-die
+      footprint: ``width_mm`` tangentially and ``axial_half_length``
+      (from ``die_length_mm``) axially, with ``corner_radius_mm`` blending
+      the contact-face edges.
+    - The **anvil/opposing die** (-normal side) uses the exact same configured
+      tool-die footprint and never moves; within that footprint it is an
+      impenetrable displacement boundary
       holding material at ``stock_radius_mm`` (it never reduces anything,
       only prevents bulging past the original surface).
 
@@ -689,12 +663,10 @@ def _apply_strike_3d(
     influence_margin_anvil_mm = max(2.0 * half_width_anvil * (2.0 * anvil_tangential_bias) * reach_scale, margin_floor_mm)
     axial_margin_backward_mm = max(2.0 * axial_half_length * (2.0 * anvil_axial_bias) * reach_scale, margin_floor_mm)
     axial_margin_forward_mm = forward_margin_mm(axial_margin_backward_mm)
-    disc_axial_bias, disc_tangential_bias = _footprint_bias(2.0 * disc_axial_half_length, 2.0 * upper_die_radius_mm)
-    disc_axial_margin_backward_mm = max(2.0 * disc_axial_half_length * (2.0 * disc_axial_bias) * reach_scale, margin_floor_mm)
-    disc_axial_margin_forward_mm = forward_margin_mm(disc_axial_margin_backward_mm)
-
-    def disc_half_width_at(axial_offset: float) -> float:
-        return math.sqrt(max(0.0, upper_die_radius_mm**2 - axial_offset**2))
+    striking_axial_bias, striking_tangential_bias = _footprint_bias(2.0 * axial_half_length, width_mm)
+    striking_axial_margin_backward_mm = max(2.0 * axial_half_length * (2.0 * striking_axial_bias) * reach_scale, margin_floor_mm)
+    striking_axial_margin_forward_mm = forward_margin_mm(striking_axial_margin_backward_mm)
+    influence_margin_striking_mm = max(2.0 * half_width_anvil * (2.0 * striking_tangential_bias) * reach_scale, margin_floor_mm)
 
     in_footprint = [[False] * segment_count for _ in range(station_count)]
     touched: set[int] = set()
@@ -708,37 +680,32 @@ def _apply_strike_3d(
     removed_area_mm2 = 0.0
     angular_step = 2.0 * math.pi / segment_count
 
-    # --- Striking die: a flat-faced circular disc, its lens-shaped taper
-    # additionally cut off at disc_axial_half_length (+ margin) from the
-    # segment it targets. The rigid reach itself (disc_axial_half_length)
-    # stays symmetric and unchanged -- only the bulge margin beyond it is
-    # forward-biased.
+    # --- Striking die: rectangular/radiused configured tool footprint.
     for station in range(station_count):
         signed_offset = station_x[station] - center_x
         axial_offset = abs(signed_offset)
-        margin = margin_for(signed_offset, disc_axial_margin_backward_mm, disc_axial_margin_forward_mm)
-        if axial_offset > disc_axial_half_length + margin + 1e-9:
-            continue  # far outside this strike's zone of influence -- untouched.
+        margin = margin_for(signed_offset, striking_axial_margin_backward_mm, striking_axial_margin_forward_mm)
+        if axial_offset > axial_half_length + margin + 1e-9:
+            continue
         touched.add(station)
-        if axial_offset > disc_axial_half_length + 1e-9:
-            continue  # in the bulge margin but not rigidly held at this station.
-        half_width = disc_half_width_at(axial_offset)
-        if half_width <= 0.0:
-            continue  # the disc's own circular taper does not reach this far.
+        if axial_offset > axial_half_length + 1e-9:
+            continue
         row = new_grid[station]
         footprint_row = in_footprint[station]
         for index, theta in enumerate(angles):
             delta = theta + rotation_rad
             alignment = math.sin(delta)
             if alignment <= 1e-9:
-                continue  # this ray is on the anvil's side (or tangent).
+                continue
             old_radius = row[index]
-            clipped = _die_clip_radius(old_radius, alignment, math.cos(delta), support_mm, half_width, 0.0)
+            clipped = _die_clip_radius(
+                old_radius, alignment, math.cos(delta), support_mm, half_width_anvil, corner_radius_mm
+            )
             if clipped is not None:
                 row[index] = clipped
                 if clipped < old_radius:
                     removed_area_mm2 += 0.5 * (old_radius * old_radius - clipped * clipped) * angular_step
-            if abs(row[index] * math.cos(delta)) <= half_width + 1e-9:
+            if abs(row[index] * math.cos(delta)) <= half_width_anvil + 1e-9:
                 footprint_row[index] = True
 
     # --- Anvil: rectangular footprint, reaching axial_half_length (+
@@ -769,24 +736,19 @@ def _apply_strike_3d(
     if not touched_stations:
         return new_grid
 
-    # Disc bulge: relax each untouched ray on the striking side smoothly
-    # toward its own known target, weighted by an axial x tangential
-    # raised-cosine fade -- applied immediately and directly (no aggregate
-    # volume solve), since this pass and the anvil pass below can never
-    # touch the same ray (they occupy opposite hemispheres of sin(delta)).
+    # Striking-die bulge: relax untouched rays adjacent to the same
+    # rectangular/radiused footprint toward the target.
     for station in touched_stations:
         signed_offset = station_x[station] - center_x
         axial_offset = abs(signed_offset)
-        margin = margin_for(signed_offset, disc_axial_margin_backward_mm, disc_axial_margin_forward_mm)
-        axial_beyond = max(0.0, axial_offset - disc_axial_half_length)
+        margin = margin_for(signed_offset, striking_axial_margin_backward_mm, striking_axial_margin_forward_mm)
+        axial_beyond = max(0.0, axial_offset - axial_half_length)
         if axial_beyond >= margin:
             continue
         axial_factor = (
             1.0 if axial_beyond <= 0.0
             else 0.5 * (1.0 + math.cos(math.pi * axial_beyond / margin))
         )
-        half_width = disc_half_width_at(min(axial_offset, disc_axial_half_length))
-        influence_margin_disc_mm = max(2.0 * half_width * (2.0 * disc_tangential_bias) * reach_scale, margin_floor_mm)
         footprint_row = in_footprint[station]
         row = new_grid[station]
         target_row = target_radii_grid[station]
@@ -795,13 +757,13 @@ def _apply_strike_3d(
                 continue
             delta = theta + rotation_rad
             if math.sin(delta) <= 1e-9:
-                continue  # only the striking die's own hemisphere bulges here.
+                continue
             tangential = abs(row[index] * math.cos(delta))
-            tangential_beyond = tangential - half_width
+            tangential_beyond = tangential - half_width_anvil
             if tangential_beyond <= 0.0:
                 tangential_factor = 1.0
-            elif tangential_beyond < influence_margin_disc_mm:
-                tangential_factor = 0.5 * (1.0 + math.cos(math.pi * tangential_beyond / influence_margin_disc_mm))
+            elif tangential_beyond < influence_margin_striking_mm:
+                tangential_factor = 0.5 * (1.0 + math.cos(math.pi * tangential_beyond / influence_margin_striking_mm))
             else:
                 continue
             weight = axial_factor * tangential_factor
@@ -875,19 +837,17 @@ def _apply_strike_3d(
             # -- see _GROWTH_MARGIN_FRACTION -- so growth stays local to the
             # strike instead of competing with far-field convergence.
             margin = _GROWTH_MARGIN_FRACTION * margin_for(
-                signed_offset, disc_axial_margin_backward_mm, disc_axial_margin_forward_mm
+                signed_offset, striking_axial_margin_backward_mm, striking_axial_margin_forward_mm
             )
-            axial_beyond = max(0.0, axial_offset - disc_axial_half_length)
+            axial_beyond = max(0.0, axial_offset - axial_half_length)
             if axial_beyond >= margin:
                 continue
             axial_factor = (
                 1.0 if axial_beyond <= 0.0
                 else 0.5 * (1.0 + math.cos(math.pi * axial_beyond / margin))
             )
-            half_width = disc_half_width_at(min(axial_offset, disc_axial_half_length))
-            influence_margin_disc_mm = _GROWTH_MARGIN_FRACTION * max(
-                2.0 * half_width * (2.0 * disc_tangential_bias) * reach_scale, margin_floor_mm
-            )
+            half_width = half_width_anvil
+            influence_margin_striking_growth_mm = _GROWTH_MARGIN_FRACTION * influence_margin_striking_mm
             footprint_row = in_footprint[station]
             row = new_grid[station]
             target_row = target_radii_grid[station]
@@ -914,8 +874,8 @@ def _apply_strike_3d(
                 tangential_beyond = tangential - half_width
                 if tangential_beyond <= 0.0:
                     tangential_factor = 1.0
-                elif tangential_beyond < influence_margin_disc_mm:
-                    tangential_factor = 0.5 * (1.0 + math.cos(math.pi * tangential_beyond / influence_margin_disc_mm))
+                elif tangential_beyond < influence_margin_striking_growth_mm:
+                    tangential_factor = 0.5 * (1.0 + math.cos(math.pi * tangential_beyond / influence_margin_striking_growth_mm))
                 else:
                     continue
                 weight = axial_factor * tangential_factor

@@ -231,32 +231,18 @@ class SliceSettings:
     retract/re-strike depth passes, exactly as before.
 
     Two rigid surfaces act on every strike: a moving (striking) die and a
-    fixed anvil, and -- for the *preview* only -- both now have a real,
-    finite contact footprint by default (not the machine-command coordinates
-    themselves; see below).  ``upper_die_radius_mm`` describes the striking
-    die (machine +Z) as a flat-faced circular disc of that radius.
-    ``die_width_mm`` and ``die_length_mm`` describe the fixed anvil (machine
-    -Z, never moves): the finite rectangle of its face that supports the
-    billet (width across the strike/tangential direction, length along the
-    billet axis).  ``die_corner_radius_mm`` blends the tangential edges of
-    the anvil's rectangle into a radius instead of a sharp corner.
+    fixed opposing die. For the preview, both use the same finite tool
+    geometry. ``die_width_mm`` and ``die_length_mm`` define the shared
+    rectangular contact footprint, and ``die_corner_radius_mm`` blends the
+    tangential edges instead of leaving sharp corners.
 
-    Leaving ``die_width_mm`` or ``upper_die_radius_mm`` unset (``None``)
-    does not mean "unconstrained" -- it means "pick a sensible physical
-    default from the stock geometry" (see ``__post_init__``), so that the
-    preview conserves volume by bulging displaced material sideways, the
-    way real forge-temperature steel does, without requiring the user to
-    configure die dimensions first.  The default ``upper_die_radius_mm``
-    (``stock_radius_mm``) is large enough to always fully cover the target
-    at the one segment a strike targets, so the final preview still always
-    converges exactly to the target at that default; an explicitly
-    *smaller* radius is an honest physical trade-off -- like a real round
-    punch smaller than a face, it can legitimately leave parts of that face
-    unstruck from one static position.  ``die_length_mm`` left unset
-    defaults to the *striking segment's own axial width* (resolved once the
-    mesh is known, in ``plan()``) -- by default both dies span their whole
-    segment, matching the segment model; an explicit ``die_length_mm`` can
-    still narrow or widen the anvil specifically.
+    Leaving ``die_width_mm`` unset chooses a sensible default equal to the
+    stock diameter, so both dies initially cover the billet.
+    ``die_length_mm`` left unset defaults to the striking segment's own
+    axial width (resolved once the mesh is known in ``plan()``).
+    ``upper_die_radius_mm`` is retained only for backward compatibility with
+    older saved plans/CLI calls; the current symmetric-tool preview ignores
+    it.
 
     These settings only shape the *preview's* intermediate deformation, not
     the strike coordinates themselves: the target's final geometry is
@@ -309,7 +295,7 @@ class SliceSettings:
         # own width) depends on the mesh, which isn't known yet here -- it is
         # resolved later, per segment, inside ToolpathSlicer.plan().
         if self.die_width_mm is None:
-            object.__setattr__(self, "die_width_mm", self.stock_radius_mm)
+            object.__setattr__(self, "die_width_mm", 2.0 * self.stock_radius_mm)
         if self.upper_die_radius_mm is None:
             object.__setattr__(self, "upper_die_radius_mm", self.stock_radius_mm)
 

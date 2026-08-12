@@ -42,8 +42,6 @@ from .visualization import (
     anvil_side_support,
     axial_trim_allowance_mm,
     die_contact_profile,
-    disc_contact_profile,
-    disc_rim_profile,
     find_sufficient_cycles,
     interpolate_ring,
     material_state,
@@ -363,7 +361,6 @@ class ForgePreview(ttk.Frame):
         normal_y, normal_z = math.sin(angle), math.cos(angle)
         tangent_y, tangent_z = normal_z, -normal_y
         die_width, die_corner_radius = self._active_die_geometry()
-        upper_die_radius = self._active_upper_die_radius()
 
         def draw_profile(profile, color, stipple=""):
             points = [
@@ -386,14 +383,11 @@ class ForgePreview(ttk.Frame):
                 line_length = extent * 1.25
                 lower_profile = ((-line_length, active_support), (line_length, active_support))
             draw_profile(lower_profile, self.die)
-            # The upper die never moves in this view, but it must always be
-            # drawn touching wherever the material actually currently is on
-            # its side -- not a fixed pristine position, which can drift out
-            # of contact ("levitate") once an earlier rotation has already
-            # reduced that side -- and as its own finite circular disc, not
-            # an unbounded plane.
+            # The opposing die has the exact same rectangular/radiused tool
+            # geometry. It stays fixed in this view and is mirrored to the
+            # opposite side of the billet.
             anvil_support = self._stroke_start_anvil_support()
-            upper_profile = disc_contact_profile(upper_die_radius, 0.0, -anvil_support, samples=20)
+            upper_profile = die_contact_profile(die_width, die_corner_radius, -anvil_support, samples=20)
             if upper_profile is None:
                 line_length = extent * 1.25
                 upper_profile = ((-line_length, -anvil_support), (line_length, -anvil_support))
@@ -401,11 +395,9 @@ class ForgePreview(ttk.Frame):
 
         die_dimensions = ""
         if die_width is not None:
-            die_dimensions = f"  lower_die_width={die_width:.1f} mm"
+            die_dimensions = f"  die_width={die_width:.1f} mm"
             if die_corner_radius > 0:
                 die_dimensions += f" R{die_corner_radius:.1f}"
-        if upper_die_radius is not None:
-            die_dimensions += f"  upper_die_radius={upper_die_radius:.1f} mm"
         self.canvas.create_text(
             left + 10,
             top + height - 4,
@@ -418,7 +410,7 @@ class ForgePreview(ttk.Frame):
             fill=self.text,
             font=("Consolas", 9),
         )
-        self.canvas.create_text(left + 10, top + 5, anchor="nw", text="red: remaining stock   green hatch: target geometry   gold: lower die (moves)   translucent blue: fixed upper die, sized circular disc (toggle below)   dashed: original cylinder", fill="#d9e2f2", font=("Segoe UI", 9))
+        self.canvas.create_text(left + 10, top + 5, anchor="nw", text="red: remaining stock   green hatch: target geometry   gold: moving tool die   translucent blue: fixed matching tool die, sized circular disc (toggle below)   dashed: original cylinder", fill="#d9e2f2", font=("Segoe UI", 9))
 
     def _draw_axial_plan(self, left: int, top: int, width: int, height: int, state: tuple) -> None:
         assert self.plan is not None
@@ -829,7 +821,7 @@ class Forge3DPreview(ttk.Frame):
         if self.show_dies:
             self._draw_upper_die(project, depth)
             self._draw_lower_die(project, depth)
-        canvas.create_text(22, height - 20, anchor="w", text="solid red: remaining clipped stock   green wireframe: target geometry   gold: lower die (moves)   translucent blue: fixed upper die, sized circular disc (toggle below)", fill=self.text, font=("Segoe UI", 9))
+        canvas.create_text(22, height - 20, anchor="w", text="solid red: remaining clipped stock   green wireframe: target geometry   gold: moving tool die   translucent blue: fixed matching tool die, sized circular disc (toggle below)", fill=self.text, font=("Segoe UI", 9))
         operation = self.plan.operations[self.operation_index]
         canvas.create_text(width - 22, height - 20, anchor="e", text=f"step {self.operation_index + 1}/{len(self.plan.operations)} · A={float(operation['rotation']):.0f}°", fill=self.text, font=("Segoe UI", 9))
         self._draw_axis_gizmo(width, height)
@@ -1104,43 +1096,34 @@ class Forge3DPreview(ttk.Frame):
         )
 
     def _draw_upper_die(self, project, view_depth) -> None:
-        """The upper die: never moves in this view, but must be drawn as a
-        real, sized circular disc actually touching wherever the material
-        currently sits on its side.
-
-        In real life it is the die that actually travels in Z, but it is
-        rendered here as a fixed, translucent plate always on the opposite
-        side of the billet from the lower die. Its rendered depth tracks the
-        material's actual current boundary there -- not a fixed pristine
-        stock-radius position, which can drift out of contact ("levitate")
-        once an earlier rotation has already reduced that side -- so it
-        never appears to float clear of the billet.
-        """
+        """Draw the fixed opposing die using the same tool geometry as the moving die."""
         assert self.plan is not None
         operation = self.plan.operations[self.operation_index]
         metadata = operation["metadata"]
-        upper_die_radius = float(metadata.get("upper_die_radius_mm") or self.stock_radius)
         section = self.plan.sections[self.selected_station]
         angle = math.radians(self.selected_rotation)
         normal_y, normal_z = math.sin(angle), math.cos(angle)
         tangent_y, tangent_z = normal_z, -normal_y
 
+        die_width = metadata.get("die_width_mm")
+        corner_radius = float(metadata.get("die_corner_radius_mm", 0.0) or 0.0)
+        die_length = metadata.get("die_length_mm")
+        axial_half_length = die_length / 2.0 if die_length is not None else max(0.75, self.stock_radius * 0.3)
         anvil_support = self._stroke_start_anvil_support()
-        plate_thickness = max(self.stock_radius * 0.35, 1.0)
-        # The upper die is a real, physical circular disc: it always renders
-        # as its full true circle at upper_die_radius_mm, never flattened or
-        # shrunk. The contact *mechanics* still confine this strike's own
-        # rigid effect to the one segment it targets (see
-        # visualization._apply_strike_3d's disc_axial_half_length) -- that is
-        # a computational-geometry modelling choice about how far this one
-        # strike's commanded depth is trusted to apply, not a claim that the
-        # tool itself is somehow physically smaller or clipped, so the
-        # rendered tool is decoupled from it and always shown at full size.
-        rim = disc_rim_profile(upper_die_radius, upper_die_radius, sides=self._die_tessellation_samples())
-        self._draw_solid_disc(
-            project, view_depth, section.x_model_mm, rim,
-            -anvil_support, -plate_thickness, normal_y, normal_z, tangent_y, tangent_z,
-            self.upper_die, stipple="gray50",
+        contact_profile = die_contact_profile(
+            die_width, corner_radius, -anvil_support, samples=self._die_tessellation_samples()
+        )
+        if contact_profile is None:
+            plate_half_width = self.stock_radius * 1.8
+            contact_profile = ((-plate_half_width, -anvil_support), (plate_half_width, -anvil_support))
+
+        block_depth = max(self.stock_radius * 1.4, 4.0)
+        # This die is mirrored: its solid extends away from the workpiece in
+        # the negative-normal direction.
+        back_profile = tuple((offset, depth - block_depth) for offset, depth in contact_profile)
+        self._draw_solid_profile_prism(
+            project, view_depth, section.x_model_mm, axial_half_length, normal_y, normal_z, tangent_y, tangent_z,
+            contact_profile, back_profile, self.upper_die, stipple="gray50",
         )
 
 
@@ -1560,7 +1543,7 @@ class ToolpathApp(tk.Tk):
         ).grid(row=7, column=0, columnspan=3, sticky="w", padx=6, pady=4)
 
         die_box = ttk.LabelFrame(
-            shell, text="3. Die geometry (lower die: rectangle · upper die: circular disc)", padding=10
+            shell, text="3. Die geometry (applies to both opposing dies)", padding=10
         )
         die_box.pack(fill="x", pady=(0, 10))
         ttk.Label(
@@ -1619,20 +1602,12 @@ class ToolpathApp(tk.Tk):
             wraplength=1040,
         ).grid(row=2, column=1, columnspan=2, sticky="w", padx=6, pady=4)
 
-        upper_die_field = ttk.Frame(die_box)
-        upper_die_field.grid(row=3, column=0, sticky="ew", padx=6, pady=4)
-        ttk.Label(upper_die_field, text="Upper die radius, Z (mm)").pack(anchor="w")
-        ttk.Entry(upper_die_field, textvariable=self.upper_die_radius, width=18).pack(fill="x")
         ttk.Label(
             die_box,
-            text=(
-                "The upper (striking) die's flat-faced circular contact radius. Blank keeps it "
-                "large enough to always fully cover the target at the station it strikes."
-            ),
+            text="The same length, width, and corner radius are used for both opposing tool dies.",
             foreground="#9fb0c9",
             wraplength=1040,
-        ).grid(row=3, column=1, columnspan=2, sticky="w", padx=6, pady=4)
-        self._on_die_shape_changed()
+        ).grid(row=3, column=0, columnspan=3, sticky="w", padx=6, pady=4)
 
         actions = ttk.Frame(shell)
         actions.pack(fill="x", pady=(0, 10))
@@ -1844,7 +1819,6 @@ class ToolpathApp(tk.Tk):
                 die_width_mm=self._parse_optional_mm(self.die_width.get()),
                 die_length_mm=self._parse_optional_mm(self.die_length.get()),
                 die_corner_radius_mm=float(self.die_corner_radius.get().strip() or "0"),
-                upper_die_radius_mm=self._parse_optional_mm(self.upper_die_radius.get()),
             )
         except ValueError as error:
             raise ToolpathPlanningError("All numeric fields must contain valid numbers.") from error
